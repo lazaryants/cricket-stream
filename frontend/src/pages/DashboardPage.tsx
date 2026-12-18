@@ -1,3 +1,4 @@
+import SettingsIcon from "@mui/icons-material/Settings";
 import LibraryBooksIcon
   from "@mui/icons-material/LibraryBooks";
 import MonitorHeartIcon
@@ -183,7 +184,7 @@ export default function DashboardPage() {
             + "rgba(255,255,255,0.08)",
         }}
       >
-        <Toolbar>
+        <Toolbar sx={{ flexWrap: "wrap", py: 0.75 }}>
           <SensorsIcon
             sx={{
               mr: 1.5,
@@ -273,6 +274,14 @@ export default function DashboardPage() {
               <LibraryBooksIcon />
             </IconButton>
           </Tooltip>
+          {(user.role === "admin" || user.is_superuser) && (
+            <Tooltip title={t("maintenance.title")}>
+              <IconButton component={Link} to="/maintenance" color="inherit"
+                aria-label={t("maintenance.title")}>
+                <SettingsIcon />
+              </IconButton>
+            </Tooltip>
+          )}
           {(user.role === "admin"
             || user.is_superuser
           ) && (

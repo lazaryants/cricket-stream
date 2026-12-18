@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
-import threading
-from collections import deque
+from time import monotonic
+from app.engine.noise import DTS, URL, NoiseFilter
+from app.engine.log_archive import LogArchive
+from app.engine.maintenance import policies
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,9 @@ class SessionLogger:
             configured_directory
         )
 
-        self._write_lock = threading.Lock()
+        self.archive = LogArchive(self.directory)
+        self.noise = NoiseFilter()
+        self._next_error = 0.0
 
     def _normalize_uuid(
         self,
@@ -113,11 +116,22 @@ class SessionLogger:
             "unexpectedly",
             "broken pipe",
             "connection reset",
+            "connection refused",
+            "timed out",
+            "server returned 4",
+            "server returned 5",
+            "unreachable",
+            "forbidden",
+            "unauthorized",
+            "fatal",
             "force killing",
         )
 
         warning_markers = (
             "warning",
+            "reconnect",
+            "deprecated",
+            "dropping",
             "retry",
             "restart scheduled",
             "stopping",
@@ -138,193 +152,53 @@ class SessionLogger:
 
         return "info"
 
-    def add(
-        self,
-        stream_id: int,
-        session_uuid: UUID | str,
-        message: str,
-        *,
-        source: str | None = None,
-        level: str | None = None,
-    ) -> dict[str, Any]:
-        """
-        Сначала добавляет строку в существующий live-буфер,
-        затем делает append в JSONL-файл сессии.
+    def process_line(self, sid, uid, source, text):
+        # Parse codec metadata in FFmpegProcess before calling this method.
+        message = URL.sub("[URL]", text)[:8192]
+        level = self._detect_level(message)
+        if DTS.search(message) and level != "error":
+            level = "warning"
+        if not self.noise.accept(sid, uid, source, level, message,
+                                 policies.for_stream(sid).verbose):
+            return
+        prefix = "[stderr]" if source == "ffmpeg" else "[streamlink]"
+        self._emit(sid, uid, source, level, f"{prefix} {message}")
 
-        Ошибка файлового архива не должна останавливать
-        видеопоток, поэтому она выводится в stderr backend,
-        но не пробрасывается в FFmpegProcess.
-        """
-        log_buffer.add(
-            stream_id,
-            message,
-        )
+    def flush(self, force=False):
+        for args in self.noise.due(force):
+            self._emit(*args)
 
-        now = datetime.now(
-            timezone.utc
-        )
+    def _emit(self, sid, uid, source, level, message):
+        self.add(sid, uid, message, source=source, level=level)
+        print(f"[{source}] stream={sid} {message}", flush=True)
 
-        item: dict[str, Any] = {
-            "time": now.isoformat(),
+    def add(self, stream_id: int, session_uuid: UUID | str, message: str, *,
+            source: str | None = None, level: str | None = None) -> dict[str, Any]:
+        message = URL.sub("[URL]", message)[:8192]
+        log_buffer.add(stream_id, message, level=level,
+                       source=source if source in ("ffmpeg", "streamlink") else None)
+        item = {
+            "time": datetime.now(timezone.utc).isoformat(),
             "stream_id": stream_id,
-            "session_uuid": (
-                self._normalize_uuid(
-                    session_uuid
-                )
-            ),
-            "source": (
-                source
-                or self._detect_source(
-                    message
-                )
-            ),
-            "level": (
-                level
-                or self._detect_level(
-                    message
-                )
-            ),
+            "session_uuid": self._normalize_uuid(session_uuid),
+            "source": source or self._detect_source(message),
+            "level": level or self._detect_level(message),
             "message": message,
         }
-
         try:
-            self._append(
-                session_uuid,
-                item,
-            )
+            self.archive.append(item, policies.current.logs)
         except Exception as exc:
-            print(
-                "[SESSION LOGGER] "
-                f"write failed "
-                f"session={session_uuid} "
-                f"stream={stream_id}: {exc}",
-                flush=True,
-            )
-
+            if monotonic() >= self._next_error:
+                print(f"[SESSION LOGGER] write failed: {exc}", flush=True)
+                self._next_error = monotonic() + 60
         return item
 
-    def _append(
-        self,
-        session_uuid: UUID | str,
-        item: dict[str, Any],
-    ) -> None:
-        path = self.path_for(
-            session_uuid
-        )
+    def get(self, session_uuid: UUID | str, *, limit: int = 100,
+            source: str | None = None, level: str | None = None) -> list[dict[str, Any]]:
+        return self.archive.tail(session_uuid, max(1, min(int(limit), 5000)), source, level)
 
-        line = json.dumps(
-            item,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-
-        with self._write_lock:
-            path.parent.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
-            with path.open(
-                "a",
-                encoding="utf-8",
-            ) as file:
-                file.write(line)
-                file.write("\n")
-
-    def get(
-        self,
-        session_uuid: UUID | str,
-        *,
-        limit: int = 100,
-        source: str | None = None,
-        level: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """
-        Возвращает последние подходящие записи.
-
-        Читается только хвост файла через deque, поэтому
-        весь многогигабайтный лог в память не загружается.
-        """
-        safe_limit = max(
-            1,
-            min(
-                int(limit),
-                5000,
-            ),
-        )
-
-        path = self.path_for(
-            session_uuid
-        )
-
-        if not path.is_file():
-            return []
-
-        # При наличии фильтров берём увеличенный хвост.
-        # Это не полнотекстовый поиск по гигабайтному файлу,
-        # а быстрый endpoint для последних записей UI.
-        tail_size = (
-            safe_limit
-            if source is None and level is None
-            else min(
-                max(
-                    safe_limit * 20,
-                    1000,
-                ),
-                100_000,
-            )
-        )
-
-        with path.open(
-            "r",
-            encoding="utf-8",
-            errors="replace",
-        ) as file:
-            lines = deque(
-                file,
-                maxlen=tail_size,
-            )
-
-        items: list[dict[str, Any]] = []
-
-        for line in lines:
-            line = line.strip()
-
-            if not line:
-                continue
-
-            try:
-                item = json.loads(
-                    line
-                )
-            except json.JSONDecodeError:
-                # Последняя строка теоретически может быть
-                # повреждена при аварийном завершении записи.
-                continue
-
-            if (
-                source is not None
-                and item.get("source") != source
-            ):
-                continue
-
-            if (
-                level is not None
-                and item.get("level") != level
-            ):
-                continue
-
-            items.append(item)
-
-        return items[-safe_limit:]
-
-    def exists(
-        self,
-        session_uuid: UUID | str,
-    ) -> bool:
-        return self.path_for(
-            session_uuid
-        ).is_file()
+    def exists(self, session_uuid: UUID | str) -> bool:
+        return any(not p.is_symlink() and p.is_file() for p in self.archive.paths(session_uuid))
 
 
 session_logger = SessionLogger()

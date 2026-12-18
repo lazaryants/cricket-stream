@@ -331,16 +331,8 @@ class FFmpegProcess:
             if not text:
                 continue
 
-            session_logger.add(
-                self.stream_id,
-                self.session_uuid,
-                f"[streamlink] {text}",
-            )
-
-            print(
-                "[STREAMLINK]",
-                text,
-                flush=True,
+            session_logger.process_line(
+                self.stream_id, self.session_uuid, "streamlink", text
             )
 
     async def _read_progress(
@@ -419,20 +411,9 @@ class FFmpegProcess:
             if not text:
                 continue
 
-            session_logger.add(
-                self.stream_id,
-                self.session_uuid,
-                f"[stderr] {text}",
-            )
-
-            self._parse_media_metadata(
-                text
-            )
-
-            print(
-                "[FFMPEG stderr]",
-                text,
-                flush=True,
+            self._parse_media_metadata(text)
+            session_logger.process_line(
+                self.stream_id, self.session_uuid, "ffmpeg", text
             )
 
     async def _wait_source_exit(

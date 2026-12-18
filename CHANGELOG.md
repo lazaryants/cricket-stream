@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### 1.1.0 candidate
+
+- [System maintenance](docs/en/MAINTENANCE.md) with log rotation, cleanup previews, retention, per-stream diagnostics and bounded retries.
+- Read session tails backwards and summarize repeated process warnings before writing logs.
+
 ### Planned
 
 - Scheduled stream starts
