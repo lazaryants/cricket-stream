@@ -8,6 +8,7 @@ export const LANGUAGE_STORAGE_KEY =
 
 export const translations = {
   en: {
+    "maintenance.title": "System maintenance",
     "language.english": "English",
     "language.russian": "Russian",
     "language.switch": "Change language",
@@ -570,6 +571,7 @@ export const translations = {
   },
 
   ru: {
+    "maintenance.title": "Обслуживание системы",
     "language.english": "Английский",
     "language.russian": "Русский",
     "language.switch": "Изменить язык",

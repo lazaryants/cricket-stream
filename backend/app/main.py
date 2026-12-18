@@ -6,7 +6,9 @@ from contextlib import suppress
 
 from fastapi import FastAPI
 
-from app.api.v1 import auth
+from app.api.v1 import auth, maintenance
+from app.engine.maintenance import policies
+from app.engine.session_logger import session_logger
 from app.api.v1 import components
 from app.api.v1 import nodes
 from app.api.v1 import sessions
@@ -19,7 +21,7 @@ from app.api.v1.saved_sources import (
 )
 from app.api.v1 import streams
 from app.api.v1 import users
-from app.core.config import settings
+from app.core.config import release_version, settings
 from app.engine.lifecycle import (
     monitor_streams,
     restore_streams,
@@ -40,7 +42,9 @@ async def lifespan(
         flush=True,
     )
 
+    policies.load()
     await restore_streams()
+    housekeeping = asyncio.create_task(maintenance.maintenance_loop(), name="log-maintenance")
 
     monitor_task = asyncio.create_task(
         monitor_streams(),
@@ -65,6 +69,9 @@ async def lifespan(
             flush=True,
         )
 
+        housekeeping.cancel()
+        with suppress(asyncio.CancelledError):
+            await housekeeping
         runtime_publisher_task.cancel()
         monitor_task.cancel()
 
@@ -79,13 +86,16 @@ async def lifespan(
             await monitor_task
 
         await shutdown_streams()
+        session_logger.flush(force=True)
 
 
 app = FastAPI(
     title=settings.app_name,
-    version=settings.app_version,
+    version=release_version,
     lifespan=lifespan,
 )
+
+app.include_router(maintenance.router, prefix="/api/v1")
 
 app.include_router(
     auth.router,
@@ -141,5 +151,5 @@ async def health():
     return {
         "status": "ok",
         "service": settings.app_name,
-        "version": settings.app_version,
+        "version": release_version,
     }

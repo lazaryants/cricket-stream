@@ -1,5 +1,8 @@
 import asyncio
 import logging
+from datetime import datetime, timezone
+from app.engine.maintenance import policies
+from app.engine.session_logger import session_logger
 from time import monotonic
 
 from sqlalchemy import select
@@ -26,16 +29,6 @@ from app.core.config import settings
 
 logger = logging.getLogger("lifecycle")
 
-RESTART_DELAYS = (
-    5,
-    10,
-    20,
-    40,
-    60,
-)
-
-STABLE_RESET_SECONDS = 120
-
 # Состояние хранится только в памяти backend.
 # После перезапуска backend счётчики начинаются заново.
 _restart_attempts: dict[int, int] = {}
@@ -54,32 +47,32 @@ _media_watchdog = MediaProgressWatchdog(
 )
 
 
-def _restart_delay(
-    stream_id: int,
-) -> tuple[int, int]:
-    """
-    Возвращает номер попытки и задержку перед рестартом.
-    После достижения максимума задержка остаётся 60 секунд.
-    """
-    attempt = _restart_attempts.get(
-        stream_id,
-        0,
-    )
+def restart_count(stream_id: int) -> int:
+    return _restart_attempts.get(stream_id, 0)
 
-    delay_index = min(
-        attempt,
-        len(RESTART_DELAYS) - 1,
-    )
 
-    delay = RESTART_DELAYS[
-        delay_index
-    ]
+async def _finish_if_exhausted(db, session, stream):
+    policy = policies.for_stream(stream.id)
+    attempts = restart_count(stream.id)
+    if policy.allows(attempts):
+        return False
 
-    _restart_attempts[stream_id] = (
-        attempt + 1
-    )
-
-    return attempt + 1, delay
+    # A manual stop or another session may have taken over since the poll.
+    await db.refresh(session, with_for_update=True)
+    if session.status != StreamStatus.RUNNING:
+        return True
+    if session.process_id and stream_manager.pid_alive(session.process_id):
+        return True
+    reason = (f"Automatic restart limit reached ({attempts})" if policy.enabled
+              else "Automatic restart disabled")
+    session.process_id = None
+    session.stopped_at = datetime.now(timezone.utc)
+    session.error_message = reason
+    session.status = StreamStatus.ERROR
+    stream.status = StreamStatus.ERROR
+    await db.commit()
+    session_logger.add(stream.id, session.uuid, reason, source="supervisor", level="error")
+    return True
 
 
 def _mark_healthy(
@@ -97,7 +90,7 @@ def _mark_healthy(
 
     if (
         now - started
-        >= STABLE_RESET_SECONDS
+        >= policies.for_stream(stream_id).reset_seconds
     ):
         if _restart_attempts.get(
             stream_id,
@@ -352,9 +345,9 @@ async def _restart_stream(
     Каждый поток ждёт в собственной asyncio.Task, поэтому
     Kick с задержкой 60 секунд не блокирует Twitch/YouTube.
     """
-    attempt, delay = _restart_delay(
-        stream_id
-    )
+    completed = restart_count(stream_id)
+    attempt = completed + 1
+    delay = policies.for_stream(stream_id).delay(completed)
 
     print(
         f"[SUPERVISOR] "
@@ -474,6 +467,10 @@ async def _restart_stream(
                 )
                 return
 
+            # Recheck after the sleep in case an admin changed the policy.
+            if await _finish_if_exhausted(db, session, stream):
+                return
+
             stream.status = (
                 StreamStatus.RESTARTING
             )
@@ -485,6 +482,7 @@ async def _restart_stream(
 
             await db.commit()
 
+            _restart_attempts[stream_id] = attempt
             try:
                 new_pid = (
                     await stream_manager.start(
@@ -569,9 +567,7 @@ async def _restart_stream(
 
             await db.commit()
 
-            _healthy_since[
-                stream_id
-            ] = monotonic()
+            _mark_unhealthy(stream_id)
 
             log_buffer.add(
                 stream_id,
@@ -670,9 +666,10 @@ async def monitor_streams():
                         )
 
                         if not observation.stalled:
-                            _mark_healthy(
-                                stream_id
-                            )
+                            if observation.progress_seen and observation.silence_seconds < 10:
+                                _mark_healthy(stream_id)
+                            else:
+                                _mark_unhealthy(stream_id)
                             continue
 
                         stalled = True
@@ -759,6 +756,10 @@ async def monitor_streams():
                     )
 
                     if stream is None:
+                        continue
+
+                    policies.ids[stream_id] = stream.uuid
+                    if await _finish_if_exhausted(db, session, stream):
                         continue
 
                     stream.status = (

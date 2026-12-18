@@ -2,6 +2,7 @@ import os
 import signal
 from pathlib import Path
 
+from app.engine.maintenance import policies
 from app.engine.ffmpeg import (
     FFmpegCommandBuilder,
 )
@@ -58,6 +59,7 @@ class StreamManager:
         session_uuid,
     ) -> int:
         stream_id = stream.id
+        policies.ids[stream_id] = stream.uuid
 
         existing = self.processes.get(
             stream_id

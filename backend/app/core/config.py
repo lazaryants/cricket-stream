@@ -1,4 +1,6 @@
 from functools import lru_cache
+from pathlib import Path
+import tomllib
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -44,3 +46,10 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+# A deployment may still have the original APP_VERSION=0.1.0 in .env.
+_metadata = Path(__file__).resolve().parents[2] / "pyproject.toml"
+release_version = (
+    tomllib.loads(_metadata.read_text(encoding="utf-8"))["project"]["version"]
+    if _metadata.is_file() else settings.app_version
+)

@@ -1,3 +1,4 @@
+import MaintenancePage from "./pages/MaintenancePage";
 import {
   Navigate,
   Route,
@@ -58,6 +59,7 @@ export default function App() {
           element={<LibrariesPage />}
         />
 
+        <Route path="/maintenance" element={<MaintenancePage />} />
         <Route
           path="/components"
           element={<ComponentsPage />}

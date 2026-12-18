@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID
 
 from fastapi import (
@@ -309,7 +310,8 @@ async def session_logs(
             detail="Invalid level filter",
         )
 
-    items = session_logger.get(
+    items = await asyncio.to_thread(
+        session_logger.get,
         session.uuid,
         limit=limit,
         source=source,
